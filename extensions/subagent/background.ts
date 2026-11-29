@@ -72,11 +72,9 @@ registry.set(state)
 const runs = state.runs
 
 /** Cap on simultaneously running background children. */
-export const MAX_BACKGROUND_RUNS = 8
+import { MAX_BACKGROUND_RUNS, MAX_FINISHED_RUNS } from './limits.ts'
 
-/** Finished runs kept for status listings and resume; older ones are evicted so a
- * long session's registry (each entry holds its final output) cannot grow forever. */
-export const MAX_FINISHED_RUNS = 20
+export { MAX_BACKGROUND_RUNS, MAX_FINISHED_RUNS } from './limits.ts'
 
 /** Grace between the cancel SIGTERM and the SIGKILL that ends a child ignoring it. */
 const CANCEL_KILL_GRACE_MS = 5000

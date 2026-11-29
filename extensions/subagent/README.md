@@ -7,8 +7,9 @@ Delegate tasks to specialized subagents with isolated context windows.
 - **Isolated context**: Each subagent runs in a separate `pi` process
 - **Streaming output**: See tool calls and progress as they happen
 - **Parallel streaming**: All parallel tasks stream updates simultaneously
-- **Background runs**: `{background: true}` returns a run id and notifies on completion; `{status: true}` lists runs, `{cancel: "<id>"}` stops one (signalling its process group), and `{resume: "<id>", task: "..."}` continues a finished run under its own session, so the child keeps everything it already saw; max 8 running at once
-- **Bounded fan-out**: A subagent refuses to spawn subagents of its own (an env marker the tool honors: steering, not a sandbox)
+- **Background runs**: `{background: true}` returns a run id and notifies on completion; `{status: true}` lists runs, `{cancel: "<id>"}` stops one (signalling its process group), and `{resume: "<id>", task: "..."}` continues a finished run under its own session, so the child keeps everything it already saw; max 12 running at once
+- **Nesting**: A subagent may spawn its own children, up to five levels below the session (`PI_CODE_SUBAGENT_DEPTH`, steering rather than a sandbox)
+- **Agent bus**: The session and every agent under it can message each other while they run. Incoming messages are delivered between tool calls; the `agent_message` tool sends, lists peers, drains messages, and waits for a reply
 - **Markdown rendering**: Final output rendered with proper formatting (expanded view)
 - **Usage tracking**: Shows turns, tokens, cost, and context usage per agent
 - **Abort support**: Ctrl+C propagates to kill subagent processes
@@ -27,7 +28,9 @@ subagent/
 ├── worktree.ts          # isolation: worktree setup and teardown
 ├── params.ts            # The tool schema and the types derived from it
 ├── types.ts             # Result shapes shared by the tool and its renderers
-├── concurrency.ts       # Parallel-run caps and the bounded worker pool
+├── concurrency.ts       # The bounded worker pool
+├── limits.ts            # Parallel, concurrency, background and nesting caps
+├── bus.ts               # Agent bus membership, delivery poller and the agent_message tool
 ├── registry-text.ts     # Text for /tasks, /agents and completion notices
 ├── render.ts            # Transcript formatting shared with the parent
 ├── render-result.ts     # How a call and its results are drawn
@@ -75,7 +78,7 @@ Use a chain: first have Explore find the read tool, then have Plan suggest impro
 | Mode | Parameter | Description |
 |------|-----------|-------------|
 | Single | `{ agent, task }` | One agent, one task |
-| Parallel | `{ tasks: [...] }` | Multiple agents run concurrently (max 8, 4 concurrent) |
+| Parallel | `{ tasks: [...] }` | Multiple agents run concurrently (max 24 tasks, 12 concurrent) |
 | Chain | `{ chain: [...] }` | Sequential with `{previous}` placeholder |
 
 ## Output Display
@@ -169,4 +172,6 @@ No model is pinned: each runs on the session's default model.
 
 - Output truncated to last 10 items in collapsed view (expand to see all)
 - Agents discovered fresh on each invocation (allows editing mid-session)
-- Parallel mode limited to 8 tasks, 4 concurrent
+- Parallel mode limited to 24 tasks, 12 concurrent; 12 background runs at once
+- Nesting is capped at five levels below the session, and a nested tree multiplies the live process count
+- A bus message reaches a child between turns only: a child that has already produced its final answer has exited, so use `agent_message {wait: 60}` when the next step depends on a reply

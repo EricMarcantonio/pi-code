@@ -21,6 +21,7 @@ import { cliSettings } from '../internal/cli-settings.ts'
 import { killProcessTree } from '../internal/process-tree.ts'
 import { runSubagentStartHooks } from '../internal/subagent-hooks.ts'
 import { type AgentConfig, resolveModelAlias } from './agents.ts'
+import { AGENT_DEPTH_ENV, agentBusEnv, agentBusPromptSection, agentDepth, leaveAgent } from './bus.ts'
 import { agentHooksEnv, agentInvocationArgs, agentMemoryPromptSection, childPromptBody, taskWithStartContext, unresolvedToolsError, withMemoryTools } from './child.ts'
 import { getFinalOutput } from './render.ts'
 import type { SingleResult, SubagentDetails } from './types.ts'
@@ -225,6 +226,7 @@ export async function runSingleAgent(options: RunAgentOptions): Promise<SingleRe
     result = await runSingleAgentInner({ ...options, agentId, startContexts })
     return result
   } finally {
+    leaveAgent(agentId)
     options.onPhase?.('stop', agent.name, agentId, result ? getFinalOutput(result.messages) || undefined : undefined)
   }
 }
@@ -243,6 +245,15 @@ function unknownAgentResult(agents: AgentConfig[], agentName: string, task: stri
   }
 }
 
+/** Claude's isolation: worktree gives the child an isolated copy of the repository. A
+ * boundary that cannot be created fails the run: running against the real checkout would
+ * silently drop the isolation the agent declared. */
+async function prepareWorktree(agent: AgentConfig, runCwd: string): Promise<{ worktree?: AgentWorktree } | { error: string }> {
+  if (agent.isolation !== 'worktree') return {}
+  const created = await createAgentWorktree(runCwd, agent.name)
+  return 'error' in created ? { error: created.error } : { worktree: created }
+}
+
 async function runSingleAgentInner(options: RunAgentOptions): Promise<SingleResult> {
   const { defaultCwd, agents, agentName, task, cwd, step, signal, onUpdate, makeDetails } = options
   const agent = agents.find((a) => a.name === agentName)
@@ -250,26 +261,20 @@ async function runSingleAgentInner(options: RunAgentOptions): Promise<SingleResu
   if (!agent) return unknownAgentResult(agents, agentName, task, step)
 
   const runCwd = cwd ?? defaultCwd
-  // Claude's isolation: worktree gives the child an isolated copy of the repository.
-  // A boundary that cannot be created fails the run: running against the real
-  // checkout would silently drop the isolation the agent declared.
-  let worktree: AgentWorktree | undefined
-  if (agent.isolation === 'worktree') {
-    const created = await createAgentWorktree(runCwd, agent.name)
-    if ('error' in created) {
-      return {
-        agent: agentName,
-        agentSource: agent.source,
-        task,
-        exitCode: 1,
-        messages: [],
-        stderr: `isolation: worktree could not be created: ${created.error}`,
-        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 0, turns: 0 },
-        step,
-      }
+  const prepared = await prepareWorktree(agent, runCwd)
+  if ('error' in prepared) {
+    return {
+      agent: agentName,
+      agentSource: agent.source,
+      task,
+      exitCode: 1,
+      messages: [],
+      stderr: `isolation: worktree could not be created: ${prepared.error}`,
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 0, turns: 0 },
+      step,
     }
-    worktree = created
   }
+  const worktree = prepared.worktree
   // Project/local memory is anchored at the SESSION project (defaultCwd), not the
   // model-supplied runCwd: projectApproved gates the session's repo, so anchoring the
   // store on a different (possibly unapproved) cwd would inject that repo's memory as
@@ -307,7 +312,11 @@ async function runSingleAgentInner(options: RunAgentOptions): Promise<SingleResu
   }
 
   try {
-    const promptBody = childPromptBody(agent, options.skillRoots ?? [], memorySection)
+    // The child joins this session's agent bus under its run id, before it starts, so a
+    // sibling spawned in the same batch can address it as soon as it exists.
+    const agentId = options.agentId ?? ''
+    const busEnv = agentBusEnv(agent, agentId)
+    const promptBody = childPromptBody(agent, options.skillRoots ?? [], memorySection, agentBusPromptSection(agent, agentId))
     if (promptBody.trim()) {
       tmpPrompt = await writePromptToTempFile(agent.name, promptBody)
       // Claude: the agent body IS the subagent's system prompt, replacing the
@@ -322,8 +331,9 @@ async function runSingleAgentInner(options: RunAgentOptions): Promise<SingleResu
       const invocation = getPiInvocation(args)
       const spawned = spawnChild(invocation.command, invocation.args, {
         cwd: worktree?.dir ?? runCwd,
-        // The marker lets the child's subagent tool refuse to nest further.
-        env: { ...process.env, PI_CODE_SUBAGENT: '1', ...agentHooksEnv(agent, options.agentId ?? '') },
+        // PI_CODE_SUBAGENT marks the child as one for the extensions that must not act in
+        // it; PI_CODE_SUBAGENT_DEPTH lets its own subagent tool nest up to the cap.
+        env: { ...process.env, PI_CODE_SUBAGENT: '1', [AGENT_DEPTH_ENV]: String(agentDepth() + 1), ...busEnv, ...agentHooksEnv(agent, agentId) },
       })
       if ('error' in spawned) {
         if (!currentResult.stderr) currentResult.stderr = spawned.error.message

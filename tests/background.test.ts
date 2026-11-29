@@ -14,6 +14,7 @@ import {
   cancelBackgroundRun,
   createJsonlOutputParser,
   formatStatus,
+  MAX_BACKGROUND_RUNS,
   MAX_FINISHED_RUNS,
   parseFinalOutputFromJsonl,
   resetBackgroundRuns,
@@ -236,7 +237,7 @@ describe('background run lifecycle', () => {
     children.at(-1)!.emit('close', 0)
 
     const live: FakeProc[] = []
-    for (let i = 0; i < 8; i++) {
+    for (let i = 0; i < MAX_BACKGROUND_RUNS; i++) {
       startBackgroundRun('scout', `fill ${i}`, spec(), () => {})
       live.push(children.at(-1)!)
     }
