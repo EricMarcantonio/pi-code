@@ -44,7 +44,7 @@ vi.mock('../extensions/subagent/background.ts', () => ({
   activeBackgroundRuns: activeBackgroundRunsMock,
   backgroundRun: backgroundRunMock,
   allBackgroundRuns: allBackgroundRunsMock,
-  MAX_BACKGROUND_RUNS: 8,
+  MAX_BACKGROUND_RUNS: 12,
 }))
 
 // ---------------------------------------------------------------------------
@@ -557,28 +557,45 @@ describe('project agent gate', () => {
   })
 })
 
-describe('recursion guard', () => {
-  it('refuses to run inside a subagent session', async () => {
+describe('nesting', () => {
+  it('lets a subagent child spawn its own child', async () => {
     process.env.PI_CODE_SUBAGENT = '1'
-    try {
-      const result = await execute('c1', { agent: 'scout', task: 'x' }, undefined, undefined, trustedCtx)
-      expect(text(result)).toContain('already a subagent')
-      expect(spawnCalls).toHaveLength(0)
-    } finally {
-      delete process.env.PI_CODE_SUBAGENT
-    }
+    process.env.PI_CODE_SUBAGENT_DEPTH = '1'
+    script('x', { stdout: [say('grandchild done')] })
+
+    const result = await execute('c1', { agent: 'scout', task: 'x' }, undefined, undefined, trustedCtx)
+
+    expect(text(result)).toBe('grandchild done')
+    expect(spawnCalls).toHaveLength(1)
   })
 
-  it('marks spawned children as subagent runs', async () => {
+  it('refuses at the nesting cap and names the depth', async () => {
+    process.env.PI_CODE_SUBAGENT = '1'
+    process.env.PI_CODE_SUBAGENT_DEPTH = '5'
+
+    const result = await execute('c1', { agent: 'scout', task: 'x' }, undefined, undefined, trustedCtx)
+
+    expect(text(result)).toContain('nesting cap')
+    expect(text(result)).toContain('5 levels deep')
+    expect(spawnCalls).toHaveLength(0)
+  })
+
+  it('marks spawned children as subagent runs one level deeper than their parent', async () => {
+    process.env.PI_CODE_SUBAGENT = '1'
+    process.env.PI_CODE_SUBAGENT_DEPTH = '4'
     script('inspect', { stdout: [say('ok')] })
+
     await execute('c1', { agent: 'scout', task: 'inspect' }, undefined, undefined, trustedCtx)
-    expect((spawnCalls[0].options as { env?: Record<string, string> }).env?.PI_CODE_SUBAGENT).toBe('1')
+
+    const env = (spawnCalls[0].options as { env?: Record<string, string> }).env
+    expect(env?.PI_CODE_SUBAGENT).toBe('1')
+    expect(env?.PI_CODE_SUBAGENT_DEPTH).toBe('5')
   })
 })
 
 describe('background mode', () => {
   it('refuses to start another background run at the concurrency cap', async () => {
-    activeBackgroundRunsMock.mockReturnValue(8)
+    activeBackgroundRunsMock.mockReturnValue(12)
 
     const result = await execute('c1', { background: true, agent: 'scout', task: 'x' }, undefined, undefined, trustedCtx)
 
@@ -1670,37 +1687,37 @@ describe('chain mode', () => {
 describe('parallel mode', () => {
   const tasksOf = (...names: string[]) => names.map((task) => ({ agent: 'scout', task }))
 
-  it('runs at most four of eight tasks at once', async () => {
+  it('runs at most twelve of twenty-four tasks at once', async () => {
     // The helper is pinned with literal limits elsewhere; this pins the wiring, which a
     // Promise.all or a raised MAX_CONCURRENCY would both break.
-    const tasks = Array.from({ length: 8 }, (_, i) => ({ agent: 'scout', task: `t${i}` }))
+    const tasks = Array.from({ length: 24 }, (_, i) => ({ agent: 'scout', task: `t${i}` }))
     for (const { task } of tasks) script(task, { stdout: [say('ok')], delay: 300 })
 
     const pending = execute('c1', { tasks }, undefined, undefined, trustedCtx)
     await new Promise((resolve) => setTimeout(resolve, 100))
-    expect(spawnCalls).toHaveLength(4)
+    expect(spawnCalls).toHaveLength(12)
     await pending
-    expect(spawnCalls).toHaveLength(8)
+    expect(spawnCalls).toHaveLength(24)
   })
 
-  it('refuses more than eight parallel tasks before spawning anything', async () => {
-    const tasks = Array.from({ length: 9 }, (_, i) => ({ agent: 'scout', task: `t${i}` }))
+  it('refuses more than twenty-four parallel tasks before spawning anything', async () => {
+    const tasks = Array.from({ length: 25 }, (_, i) => ({ agent: 'scout', task: `t${i}` }))
 
     const result = await execute('c1', { tasks }, undefined, undefined, trustedCtx)
 
-    expect(text(result)).toBe('Too many parallel tasks (9). Max is 8.')
+    expect(text(result)).toBe('Too many parallel tasks (25). Max is 24.')
     expect(result.details).toMatchObject({ mode: 'parallel', results: [] })
     expect(spawnMock).not.toHaveBeenCalled()
   })
 
-  it('accepts exactly eight parallel tasks', async () => {
-    const names = Array.from({ length: 8 }, (_, i) => `t${i}`)
+  it('accepts exactly twenty-four parallel tasks', async () => {
+    const names = Array.from({ length: 24 }, (_, i) => `t${i}`)
     for (const name of names) script(name, { stdout: [say(name)] })
 
     const result = await execute('c1', { tasks: tasksOf(...names) }, undefined, undefined, trustedCtx)
 
-    expect(spawnMock).toHaveBeenCalledTimes(8)
-    expect(text(result).split('\n\n')[0]).toBe('Parallel: 8/8 succeeded')
+    expect(spawnMock).toHaveBeenCalledTimes(24)
+    expect(text(result).split('\n\n')[0]).toBe('Parallel: 24/24 succeeded')
   })
 
   it('summarizes each task with its completion state and output preview', async () => {

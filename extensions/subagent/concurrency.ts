@@ -3,8 +3,7 @@
  * worker pool that honours them.
  */
 
-export const MAX_PARALLEL_TASKS = 8
-export const MAX_CONCURRENCY = 4
+export { MAX_CONCURRENCY, MAX_PARALLEL_TASKS } from './limits.ts'
 
 export async function mapWithConcurrencyLimit<TIn, TOut>(items: TIn[], concurrency: number, fn: (item: TIn, index: number) => Promise<TOut>): Promise<TOut[]> {
   if (items.length === 0) return []

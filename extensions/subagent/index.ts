@@ -32,7 +32,9 @@ import { SUBAGENT_CHANNEL } from '../internal/subagent-events.ts'
 import { skillDirs } from '../skills.ts'
 import { type AgentConfig, type AgentScope, discoverAgents } from './agents.ts'
 import { activeBackgroundRuns, allBackgroundRuns, backgroundStatusText, cancelAllBackgroundRuns } from './background.ts'
+import { agentDepth, joinSessionBus, registerAgentMessageTool, startAgentBusPoller } from './bus.ts'
 import { buildHookAgent, forkAgent, setKnownMcpAliases } from './child.ts'
+import { MAX_SUBAGENT_DEPTH } from './limits.ts'
 import { checkProjectAgentGate, type ModeContext, runBackgroundMode, runChainMode, runParallelMode, runSingleMode, wantsBackground } from './modes.ts'
 import { type MakeDetails, type SubagentMode, SubagentParams, type SubagentParamsStatic, type ToolResult } from './params.ts'
 import { agentsListText, backgroundCompletionText, cancelResultText, resumeResultText, tasksStatusText } from './registry-text.ts'
@@ -99,6 +101,19 @@ function gateModeOf(hasChain: boolean, hasTasks: boolean): SubagentMode {
   return 'single'
 }
 
+/** The refusal a session at the nesting cap gets, or undefined when it may spawn. */
+function nestingRefusal(agentScope: AgentScope): ToolResult | undefined {
+  // Nesting is allowed, but only so deep: a child inherits PI_CODE_SUBAGENT_DEPTH one
+  // above its parent's, and a session at the cap may not spawn another. A depth a nested
+  // tree cannot bound is a process tree nothing bounds.
+  const depth = agentDepth()
+  if (depth < MAX_SUBAGENT_DEPTH) return undefined
+  return {
+    content: [{ type: 'text', text: `Subagent nesting cap reached: this session is already ${depth} level${depth === 1 ? '' : 's'} deep (max ${MAX_SUBAGENT_DEPTH}). Do the work here, or return to a shallower agent to delegate it.` }],
+    details: { mode: 'single', agentScope, projectAgentsDir: null, results: [] },
+  }
+}
+
 function runForegroundMode(params: SubagentParamsStatic, mode: ModeContext): Promise<ToolResult> {
   if (params.chain?.length) return runChainMode(params.chain, mode)
   if (params.tasks?.length) return runParallelMode(params.tasks, mode)
@@ -158,9 +173,17 @@ export default function subagentExtension(pi: ExtensionAPI) {
   // (cwd, scope), dropped on session_start. The tool's execute() keeps rediscovering
   // per invocation, so a just-added agent is still runnable without a restart.
   let rosterCache: { key: string; agents: AgentConfig[] } | null = null
+  // The bus poller runs for the life of one session; a replacement starts a fresh one
+  // against the same bus, so a reply addressed to `parent` still lands.
+  let stopBusPoller: (() => void) | undefined
 
   pi.on('session_start', (_event, ctx) => {
     rosterCache = null
+    // One bus per session tree: the root joins as `parent`, and its poller delivers a
+    // reply to the root's model the same way a child receives one.
+    stopBusPoller?.()
+    joinSessionBus()
+    stopBusPoller = startAgentBusPoller(pi)
     hookCwd = ctx.cwd
     hookApproved = isProjectApprovedSilently(ctx)
     hookAgentScope = hookApproved ? 'both' : 'user'
@@ -197,6 +220,8 @@ export default function subagentExtension(pi: ExtensionAPI) {
   pi.on('agent_start', () => results.markPrompted(pi))
 
   pi.on('session_shutdown', (event, ctx) => {
+    stopBusPoller?.()
+    stopBusPoller = undefined
     results.detach(pi)
     // On quit pi is exiting, so a detached background child would keep running (and
     // spending tokens) with its completion swallowed: SIGTERM every live run, killing the
@@ -240,6 +265,7 @@ export default function subagentExtension(pi: ExtensionAPI) {
       'Delegate tasks to specialized subagents with isolated context.',
       'Modes: single (agent + task), parallel (tasks array), chain (sequential with {previous} placeholder).',
       'Single mode also supports background: true for long tasks; a notification arrives on completion and {status: true} lists runs.',
+      'Children can delegate further (nesting up to 5 levels) and can message each other and this session with the agent_message tool while they run.',
       'Agents come from ~/.claude/agents and ~/.pi/agent/agents, plus project .claude/agents and .pi/agents once the project is trusted.',
       'agentScope: "user" or "project" narrows to one source.',
     ].join(' '),
@@ -251,14 +277,8 @@ export default function subagentExtension(pi: ExtensionAPI) {
       // so a default call can reach every agent it lists. An explicit agentScope
       // still narrows or widens; the invocation gate below applies either way.
       const agentScope: AgentScope = params.agentScope ?? (isProjectApprovedSilently(ctx) ? 'both' : 'user')
-      // Children carry PI_CODE_SUBAGENT; without this check they could spawn
-      // grandchildren without limit.
-      if (process.env.PI_CODE_SUBAGENT) {
-        return {
-          content: [{ type: 'text', text: 'Nested subagent runs are not allowed: this session is already a subagent.' }],
-          details: { mode: 'single', agentScope, projectAgentsDir: null, results: [] },
-        }
-      }
+      const refused = nestingRefusal(agentScope)
+      if (refused) return refused
       const discovery = discoverAgents(ctx.cwd, agentScope)
       const agents = discovery.agents
 
@@ -335,6 +355,10 @@ export default function subagentExtension(pi: ExtensionAPI) {
       return new Text(text?.type === 'text' ? text.text : '(no output)', 0, 0)
     },
   })
+
+  // The bus tool is registered in every session, not only where a subagent exists: the
+  // root sends with it too, and before a first child it explains that no bus is running.
+  registerAgentMessageTool(pi)
 
   // Claude's /tasks: background-run status at a glance, returning immediately without
   // interrupting the agent; the only other way to see these is to ask the model.

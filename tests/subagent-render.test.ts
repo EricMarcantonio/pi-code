@@ -534,10 +534,10 @@ describe('subagent execute guards', () => {
     expect(result.content[0]).toEqual({ type: 'text', text: 'Invalid parameters. Provide exactly one mode.\nAvailable agents: none' })
   })
 
-  it('refuses more than eight parallel tasks before spawning anything', async () => {
-    const tasks = Array.from({ length: 9 }, () => ({ agent: 'scout', task: 't' }))
+  it('refuses more than twenty-four parallel tasks before spawning anything', async () => {
+    const tasks = Array.from({ length: 25 }, () => ({ agent: 'scout', task: 't' }))
     const result = await execute('c1', { tasks }, undefined, undefined, ctx)
-    expect(result.content[0]).toEqual({ type: 'text', text: 'Too many parallel tasks (9). Max is 8.' })
+    expect(result.content[0]).toEqual({ type: 'text', text: 'Too many parallel tasks (25). Max is 24.' })
     expect(result.details).toMatchObject({ mode: 'parallel', results: [] })
   })
 

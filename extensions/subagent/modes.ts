@@ -17,6 +17,7 @@ import { SUBAGENT_CHANNEL } from '../internal/subagent-events.ts'
 import { runSubagentStartHooks } from '../internal/subagent-hooks.ts'
 import { type AgentConfig, resolveModelAlias } from './agents.ts'
 import { activeBackgroundRuns, MAX_BACKGROUND_RUNS, startBackgroundRun } from './background.ts'
+import { AGENT_DEPTH_ENV, agentBusEnv, agentBusPromptSection, agentDepth, leaveAgent } from './bus.ts'
 import { agentHooksEnv, agentInvocationArgs, agentMemoryPromptSection, childPromptBody, taskWithStartContext, unresolvedToolsError, withMemoryTools } from './child.ts'
 import { MAX_CONCURRENCY, MAX_PARALLEL_TASKS, mapWithConcurrencyLimit } from './concurrency.ts'
 import type { ChainStepParam, MakeDetails, SubagentMode, SubagentParamsStatic, TaskItemParam, ToolResult } from './params.ts'
@@ -157,7 +158,10 @@ export async function runBackgroundMode(params: SubagentParamsStatic, context: B
   // The parent's --settings and --setting-sources, as for a foreground child (run.ts).
   args.push(...cliSettings().forwardArgs)
   let tmpPrompt: { dir: string; filePath: string } | undefined
-  const promptBody = childPromptBody(agent, skillRoots, memorySection)
+  // The id is preset so SubagentStart hooks run pre-spawn with the id the run
+  // will actually carry, and their context lands before the child's first prompt.
+  const presetId = `bg-${randomUUID().slice(0, 8)}`
+  const promptBody = childPromptBody(agent, skillRoots, memorySection, agentBusPromptSection(agent, presetId))
   if (promptBody.trim()) {
     tmpPrompt = await writePromptToTempFile(agent.name, promptBody)
     // Claude: the agent body replaces the default system prompt (see the
@@ -181,17 +185,20 @@ export async function runBackgroundMode(params: SubagentParamsStatic, context: B
   }
   // The id is preset so SubagentStart hooks run pre-spawn with the id the run
   // will actually carry, and their context lands before the child's first prompt.
-  const presetId = `bg-${randomUUID().slice(0, 8)}`
   const startContexts = await runSubagentStartHooks(agent.name, presetId)
   args.push(taskWithStartContext(task, startContexts))
   const invocation = getPiInvocation(args)
+  // Joining the bus registers the member, so it happens only once the run is otherwise
+  // ready: every return above leaves nothing behind.
+  const busEnv = agentBusEnv(agent, presetId)
   const id = startBackgroundRun(
     agent.name,
     task,
-    { command: invocation.command, args: invocation.args, cwd: worktree?.dir ?? runCwd, env: agentHooksEnv(agent, presetId), promptBody: tmpPrompt ? promptBody : undefined, maxTurns: agent.maxTurns },
+    { command: invocation.command, args: invocation.args, cwd: worktree?.dir ?? runCwd, env: { [AGENT_DEPTH_ENV]: String(agentDepth() + 1), ...busEnv, ...agentHooksEnv(agent, presetId) }, promptBody: tmpPrompt ? promptBody : undefined, maxTurns: agent.maxTurns },
     (run) => {
       removeTmpPrompt(tmpPrompt)
       const finish = (): void => {
+        leaveAgent(run.id)
         // A delivery that throws must not escape: driveRun's catch covers the synchronous
         // path, but the worktree branch reaches here from an async continuation outside it.
         try {
@@ -222,6 +229,7 @@ export async function runBackgroundMode(params: SubagentParamsStatic, context: B
   if (id === null) {
     // Lost the cap race to a parallel batch: the atomic check inside startBackgroundRun
     // refused. A pristine worktree is removed by the same cleanup a finished run uses.
+    leaveAgent(presetId)
     removeTmpPrompt(tmpPrompt)
     if (worktree) await cleanupAgentWorktree(runCwd, worktree).catch(() => {})
     return backgroundCapResult(makeDetails)

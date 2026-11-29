@@ -44,10 +44,18 @@ const HOST_LEAK_VARS = [
   'CLAUDE_CODE_DISABLE_CLAUDE_MDS',
   'MCP_OAUTH_CALLBACK_PORT',
   'CLAUDE_CODE_DISABLE_BACKGROUND_TASKS',
+  'PI_CODE_AGENT_BUS',
+  'PI_CODE_AGENT_BUS_DIR',
+  'PI_CODE_AGENT_ID',
+  'PI_CODE_AGENT_NAME',
+  'PI_CODE_SUBAGENT_DEPTH',
 ]
 
 function quarantine(): void {
   for (const name of HOST_LEAK_VARS) delete process.env[name]
+  // The agent bus is off unless a test asks for it: an on bus adds a prompt section and
+  // spawn env that assertions about prompts and argv are not written for.
+  process.env.PI_CODE_AGENT_BUS = 'off'
 }
 
 quarantine()
@@ -89,6 +97,6 @@ afterEach(() => {
   // one test leaves held would be delivered into the next test's session start.
   const holder = globalThis as Record<symbol, unknown>
   for (const key of Object.getOwnPropertySymbols(holder)) {
-    if (key.description?.startsWith('pi-code.session-mailbox.')) delete holder[key]
+    if (key.description?.startsWith('pi-code.session-mailbox.') || key.description?.startsWith('pi-code.agent-bus')) delete holder[key]
   }
 })
